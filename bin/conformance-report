@@ -1,0 +1,390 @@
+#!/usr/bin/env perl
+use v5.38;
+use File::Basename;
+use IPC::Open3;
+use Symbol 'gensym';
+
+# ============================================================
+# Role Algebra Conformance Report Generator
+#
+# Runs the conformance test suite for all modules and produces
+# a comparison report showing coverage, correctness, and
+# divergences.
+#
+# Usage:
+#   bin/conformance-report              # all modules
+#   bin/conformance-report moose mop    # specific modules
+#   bin/conformance-report --json       # JSON output
+# ============================================================
+
+my $BASE = dirname(__FILE__) . '/..';
+my $TEST_DIR = "$BASE/t";
+
+my @ALL_MODULES = qw(moose moo role-tiny object-pad mop);
+
+my @TIERS = (
+    { name => 'Core Algebra', files => [qw(
+        01-method-identity
+        02-method-conflict
+        03-method-conflict-absorption
+        04-method-requirements
+        05-field-identity
+        06-field-conflict
+        07-algebraic-properties
+        08-diamond-composition
+    )]},
+    { name => 'Resolution', files => [qw(
+        09-resolution-basic
+        10-resolution-inherited
+        11-resolution-accessors
+        12-resolution-errors
+    )]},
+    { name => 'Extended', files => [qw(
+        13-aliases-excludes
+        14-does-DOES
+    )]},
+);
+
+# --- Parse arguments ---
+my $json_mode = 0;
+my @modules;
+for my $arg (@ARGV) {
+    if ($arg eq '--json') { $json_mode = 1 }
+    else { push @modules, $arg }
+}
+@modules = @ALL_MODULES unless @modules;
+
+# --- Run tests and collect results ---
+my %results;
+
+for my $module (@modules) {
+    my $dir = "$TEST_DIR/$module";
+    unless (-d $dir) {
+        warn "Warning: $dir does not exist, skipping $module\n";
+        next;
+    }
+
+    $results{$module} = run_module_tests($module, $dir);
+}
+
+# --- Output ---
+if ($json_mode) {
+    print_json(\%results, \@modules);
+} else {
+    print_report(\%results, \@modules);
+}
+
+# ============================================================
+# Test Runner
+# ============================================================
+
+sub run_module_tests {
+    my ($module, $dir) = @_;
+    my %module_results;
+
+    for my $tier (@TIERS) {
+        for my $file (@{$tier->{files}}) {
+            my $path = "$dir/$file.t";
+            unless (-f $path) {
+                $module_results{$file} = {
+                    status => 'MISSING',
+                    tier   => $tier->{name},
+                };
+                next;
+            }
+
+            $module_results{$file} = run_single_test($path, $tier->{name});
+        }
+    }
+
+    return \%module_results;
+}
+
+sub run_single_test {
+    my ($path, $tier) = @_;
+
+    my $err = gensym;
+    my $pid = open3(my $in, my $out, $err, 'prove', '-v', $path);
+    close $in;
+
+    my @lines = <$out>;
+    my @err_lines = <$err>;
+    waitpid($pid, 0);
+    my $exit = $? >> 8;
+
+    my $output = join '', @lines;
+
+    # Check for skip_all (various TAP formats)
+    if ($output =~ /skipped:\s/i || $output =~ /^1\.\.0 # (?:Skipped|SKIP)/m) {
+        my ($reason) = $output =~ /skipped:?\s*(.+)/i;
+        return {
+            status      => 'SKIPPED',
+            tier        => $tier,
+            reason      => $reason // 'unknown',
+            tests       => 0,
+            passed      => 0,
+            failed      => 0,
+            divergences => [],
+            conformant  => [],
+        };
+    }
+
+    # Parse TAP
+    my ($total, $passed, $failed) = (0, 0, 0);
+    my (@divergences, @conformant);
+
+    for my $line (@lines) {
+        chomp $line;
+
+        # Count test results
+        if ($line =~ /^ok \d+/) {
+            $total++;
+            $passed++;
+        }
+        elsif ($line =~ /^not ok \d+/) {
+            $total++;
+            $failed++;
+        }
+
+        # Extract DIVERGENCE/CONFORMANT annotations
+        if ($line =~ /DIVERGENCE\s*(?:—|[-:])\s*(.+)/) {
+            push @divergences, $1;
+        }
+        elsif ($line =~ /CONFORMANT\s*(?:—|[-:])\s*(.+)/) {
+            push @conformant, $1;
+        }
+    }
+
+    return {
+        status      => ($exit == 0 && $failed == 0) ? 'PASS' : 'FAIL',
+        tier        => $tier,
+        tests       => $total,
+        passed      => $passed,
+        failed      => $failed,
+        divergences => \@divergences,
+        conformant  => \@conformant,
+    };
+}
+
+# ============================================================
+# Text Report
+# ============================================================
+
+sub print_report {
+    my ($results, $modules) = @_;
+
+    my $divider = "=" x 72;
+    my $thin    = "-" x 72;
+
+    say $divider;
+    say "  ROLE ALGEBRA CONFORMANCE REPORT";
+    say $divider;
+    say "";
+
+    # --- Per-module summary ---
+    for my $module (@$modules) {
+        next unless exists $results->{$module};
+        my $mod_results = $results->{$module};
+
+        say "$divider";
+        say "  Module: $module";
+        say "$divider";
+        say "";
+
+        for my $tier (@TIERS) {
+            say "  $tier->{name}";
+            say "  $thin";
+
+            for my $file (@{$tier->{files}}) {
+                my $r = $mod_results->{$file} // { status => 'MISSING' };
+                my $status = $r->{status};
+
+                if ($status eq 'SKIPPED') {
+                    printf "    %-40s  SKIP  (%s)\n", $file, $r->{reason} // '';
+                }
+                elsif ($status eq 'MISSING') {
+                    printf "    %-40s  --\n", $file;
+                }
+                elsif ($status eq 'PASS') {
+                    my $ndiv = scalar @{$r->{divergences}};
+                    my $ncon = scalar @{$r->{conformant}};
+                    my $note = '';
+                    $note .= " ${ndiv} divergence(s)" if $ndiv;
+                    $note .= " ${ncon} conformant" if $ncon;
+                    printf "    %-40s  PASS  %d/%d%s\n",
+                        $file, $r->{passed}, $r->{tests},
+                        $note ? " [$note ]" : '';
+                }
+                else {
+                    printf "    %-40s  FAIL  %d/%d\n",
+                        $file, $r->{passed}, $r->{tests};
+                }
+            }
+            say "";
+        }
+    }
+
+    # --- Coverage x Correctness Matrix ---
+    say $divider;
+    say "  COVERAGE x CORRECTNESS MATRIX";
+    say $divider;
+    say "";
+
+    # Header
+    printf "  %-14s", "";
+    printf " %12s", $_ for @$modules;
+    say "";
+    printf "  %-14s", "";
+    printf " %12s", "----" for @$modules;
+    say "";
+
+    for my $tier (@TIERS) {
+        say "  $tier->{name}:";
+        for my $file (@{$tier->{files}}) {
+            my $short = $file;
+            $short =~ s/^\d+-//;
+            $short = substr($short, 0, 14);
+            printf "  %-14s", $short;
+            for my $module (@$modules) {
+                my $r = $results->{$module}{$file} // { status => 'MISSING' };
+                my $cell;
+                if ($r->{status} eq 'SKIPPED') {
+                    $cell = 'N/A';
+                }
+                elsif ($r->{status} eq 'MISSING') {
+                    $cell = '--';
+                }
+                elsif ($r->{status} eq 'PASS') {
+                    my $ndiv = scalar @{$r->{divergences}};
+                    $cell = $ndiv ? "PASS(${ndiv}d)" : "PASS";
+                }
+                else {
+                    $cell = "FAIL";
+                }
+                printf " %12s", $cell;
+            }
+            say "";
+        }
+        say "";
+    }
+
+    # --- Summary scores ---
+    say $divider;
+    say "  SUMMARY SCORES";
+    say $divider;
+    say "";
+
+    printf "  %-20s", "";
+    printf " %12s", $_ for @$modules;
+    say "";
+    printf "  %-20s", "";
+    printf " %12s", "----" for @$modules;
+    say "";
+
+    for my $tier (@TIERS) {
+        printf "  %-20s", $tier->{name};
+        for my $module (@$modules) {
+            my ($attempted, $passed_files, $total_div) = (0, 0, 0);
+            for my $file (@{$tier->{files}}) {
+                my $r = $results->{$module}{$file} // { status => 'MISSING' };
+                next if $r->{status} eq 'SKIPPED' || $r->{status} eq 'MISSING';
+                $attempted++;
+                $passed_files++ if $r->{status} eq 'PASS';
+                $total_div += scalar @{$r->{divergences}} if $r->{divergences};
+            }
+            if ($attempted == 0) {
+                printf " %12s", "N/A";
+            } else {
+                printf " %12s", "${passed_files}/${attempted}" . ($total_div ? " ${total_div}d" : "");
+            }
+        }
+        say "";
+    }
+
+    # Overall
+    printf "  %-20s", "Overall";
+    for my $module (@$modules) {
+        my ($total_tests, $total_passed, $total_div, $files_attempted, $files_skipped) = (0, 0, 0, 0, 0);
+        for my $tier (@TIERS) {
+            for my $file (@{$tier->{files}}) {
+                my $r = $results->{$module}{$file} // { status => 'MISSING' };
+                if ($r->{status} eq 'SKIPPED') {
+                    $files_skipped++;
+                }
+                elsif ($r->{status} ne 'MISSING') {
+                    $files_attempted++;
+                    $total_tests += $r->{tests} // 0;
+                    $total_passed += $r->{passed} // 0;
+                    $total_div += scalar @{$r->{divergences}} if $r->{divergences};
+                }
+            }
+        }
+        my $coverage = sprintf "%d/%d", $files_attempted, $files_attempted + $files_skipped;
+        printf " %12s", "$coverage ${total_div}d";
+    }
+    say "";
+
+    say "";
+
+    # --- Divergence Details ---
+    say $divider;
+    say "  DIVERGENCE DETAILS";
+    say $divider;
+    say "";
+
+    for my $module (@$modules) {
+        my @all_div;
+        for my $tier (@TIERS) {
+            for my $file (@{$tier->{files}}) {
+                my $r = $results->{$module}{$file} // {};
+                next unless $r->{divergences} && @{$r->{divergences}};
+                for my $d (@{$r->{divergences}}) {
+                    push @all_div, { file => $file, detail => $d };
+                }
+            }
+        }
+
+        if (@all_div) {
+            say "  $module (" . scalar(@all_div) . " divergences):";
+            for my $d (@all_div) {
+                printf "    %-38s  %s\n", $d->{file}, $d->{detail};
+            }
+            say "";
+        } else {
+            say "  $module: no divergences";
+            say "";
+        }
+    }
+}
+
+# ============================================================
+# JSON Output
+# ============================================================
+
+sub print_json {
+    my ($results, $modules) = @_;
+
+    # Minimal JSON encoder (no dependencies)
+    say "{";
+    my @mod_parts;
+    for my $module (@$modules) {
+        next unless exists $results->{$module};
+        my @file_parts;
+        for my $tier (@TIERS) {
+            for my $file (@{$tier->{files}}) {
+                my $r = $results->{$module}{$file} // { status => 'MISSING' };
+                my $div_json = '[' . join(',', map { qq("$_") } @{$r->{divergences} // []}) . ']';
+                my $con_json = '[' . join(',', map { qq("$_") } @{$r->{conformant} // []}) . ']';
+                push @file_parts, sprintf(
+                    '    "%s": {"status":"%s","tier":"%s","tests":%d,"passed":%d,"failed":%d,"divergences":%s,"conformant":%s}',
+                    $file, $r->{status}, $r->{tier} // '',
+                    $r->{tests} // 0, $r->{passed} // 0, $r->{failed} // 0,
+                    $div_json, $con_json
+                );
+            }
+        }
+        push @mod_parts, qq(  "$module": {\n) . join(",\n", @file_parts) . "\n  }";
+    }
+    say join(",\n", @mod_parts);
+    say "}";
+}
