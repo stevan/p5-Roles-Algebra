@@ -207,13 +207,9 @@ sub print_report {
                 }
                 elsif ($status eq 'PASS') {
                     my $ndiv = scalar @{$r->{divergences}};
-                    my $ncon = scalar @{$r->{conformant}};
-                    my $note = '';
-                    $note .= " ${ndiv} divergence(s)" if $ndiv;
-                    $note .= " ${ncon} conformant" if $ncon;
+                    my $note = $ndiv ? "  [${ndiv} divergence(s)]" : '';
                     printf "    %-40s  PASS  %d/%d%s\n",
-                        $file, $r->{passed}, $r->{tests},
-                        $note ? " [$note ]" : '';
+                        $file, $r->{passed}, $r->{tests}, $note;
                 }
                 else {
                     printf "    %-40s  FAIL  %d/%d\n",
